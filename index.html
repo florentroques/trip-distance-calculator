@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Trip Distance Calculator</title>
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+    crossorigin=""
+  />
+  <style>
+    html, body { margin: 0; padding: 0; height: 100%; font-family: system-ui, sans-serif; }
+    #app { display: flex; flex-direction: column; height: 100%; }
+    #toolbar {
+      padding: 10px 14px;
+      background: #1f2937;
+      color: #f9fafb;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    #toolbar h1 { font-size: 16px; margin: 0; font-weight: 600; }
+    #toolbar button {
+      background: #374151;
+      color: #f9fafb;
+      border: 1px solid #4b5563;
+      padding: 6px 12px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    #toolbar button:hover { background: #4b5563; }
+    #toolbar button:disabled { opacity: 0.4; cursor: not-allowed; }
+    #stats { margin-left: auto; font-size: 13px; }
+    #stats strong { color: #fbbf24; }
+    #unit-toggle { display: flex; gap: 4px; align-items: center; font-size: 13px; }
+    #map { flex: 1; }
+    #hint {
+      position: absolute;
+      bottom: 16px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(31, 41, 55, 0.9);
+      color: #f9fafb;
+      padding: 8px 14px;
+      border-radius: 20px;
+      font-size: 13px;
+      pointer-events: none;
+      z-index: 1000;
+    }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <div id="toolbar">
+      <h1>Trip Distance Calculator</h1>
+      <button id="undo-btn" disabled>Undo last point</button>
+      <button id="clear-btn" disabled>Clear</button>
+      <button id="save-btn" disabled>Save</button>
+      <button id="import-btn">Import</button>
+      <input type="file" id="import-input" accept="application/json,.json" style="display:none" />
+      <label style="font-size: 13px;">
+        Mode:
+        <select id="mode-select">
+          <option value="foot" selected>Walking</option>
+          <option value="bike">Cycling</option>
+          <option value="car">Driving</option>
+        </select>
+      </label>
+      <label id="unit-toggle">
+        <input type="radio" name="unit" value="km" checked /> km
+        <input type="radio" name="unit" value="mi" /> mi
+      </label>
+      <div id="stats">
+        Points: <strong id="point-count">0</strong> &nbsp;|&nbsp;
+        Distance: <strong id="distance">—</strong> &nbsp;|&nbsp;
+        Duration: <strong id="duration">—</strong>
+      </div>
+    </div>
+    <div id="map"></div>
+    <div id="hint">Click on the map to add waypoints</div>
+  </div>
+
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+    crossorigin=""
+  ></script>
+  <script>
+    const OSRM_BASE = "https://routing.openstreetmap.de";
+    let mode = "foot";
+
+    const map = L.map("map").setView([48.8566, 2.3522], 12);
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 19,
+      attribution: "© OpenStreetMap contributors",
+    }).addTo(map);
+
+    const waypoints = [];
+    const markers = [];
+    let routeLayer = null;
+    let unit = "km";
+
+    const undoBtn = document.getElementById("undo-btn");
+    const clearBtn = document.getElementById("clear-btn");
+    const saveBtn = document.getElementById("save-btn");
+    const importBtn = document.getElementById("import-btn");
+    const importInput = document.getElementById("import-input");
+    const pointCountEl = document.getElementById("point-count");
+    const distanceEl = document.getElementById("distance");
+    const durationEl = document.getElementById("duration");
+    const hintEl = document.getElementById("hint");
+
+    let lastRoute = null;
+    let suspendFetch = false;
+
+    map.on("click", (e) => {
+      addWaypoint(e.latlng);
+    });
+
+    function addWaypoint(latlng) {
+      waypoints.push(latlng);
+      const marker = L.marker(latlng, { draggable: true })
+        .addTo(map)
+        .bindTooltip(String(waypoints.length), {
+          permanent: true,
+          direction: "top",
+          offset: [-15, -10],
+        });
+      marker.on("dragend", (e) => {
+        const idx = markers.indexOf(marker);
+        waypoints[idx] = e.target.getLatLng();
+        refresh();
+      });
+      markers.push(marker);
+      refresh();
+    }
+
+    function refresh() {
+      pointCountEl.textContent = waypoints.length;
+      undoBtn.disabled = waypoints.length === 0;
+      clearBtn.disabled = waypoints.length === 0;
+      hintEl.style.display = waypoints.length === 0 ? "block" : "none";
+      retagMarkers();
+      if (suspendFetch) return;
+      if (waypoints.length >= 2) {
+        fetchRoute();
+      } else {
+        clearRoute();
+        distanceEl.textContent = "—";
+        durationEl.textContent = "—";
+        lastRoute = null;
+        saveBtn.disabled = true;
+      }
+    }
+
+    function retagMarkers() {
+      markers.forEach((m, i) => {
+        m.setTooltipContent(String(i + 1));
+      });
+    }
+
+    function clearRoute() {
+      if (routeLayer) {
+        map.removeLayer(routeLayer);
+        routeLayer = null;
+      }
+    }
+
+    async function fetchRoute() {
+      const coords = waypoints.map((w) => `${w.lng},${w.lat}`).join(";");
+      const url = `${OSRM_BASE}/routed-${mode}/route/v1/${mode}/${coords}?overview=full&geometries=geojson`;
+      distanceEl.textContent = "…";
+      durationEl.textContent = "…";
+      try {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`OSRM ${res.status}`);
+        const data = await res.json();
+        if (!data.routes || data.routes.length === 0) {
+          throw new Error("No route found");
+        }
+        const route = data.routes[0];
+        drawRoute(route.geometry);
+        distanceEl.textContent = formatDistance(route.distance);
+        durationEl.textContent = formatDuration(route.duration);
+        lastRoute = {
+          distanceMeters: route.distance,
+          durationSeconds: route.duration,
+          geometry: route.geometry,
+        };
+        saveBtn.disabled = false;
+      } catch (err) {
+        distanceEl.textContent = "error";
+        durationEl.textContent = "—";
+        lastRoute = null;
+        saveBtn.disabled = true;
+        console.error(err);
+      }
+    }
+
+    function drawRoute(geojson) {
+      clearRoute();
+      routeLayer = L.geoJSON(geojson, {
+        style: { color: "#2563eb", weight: 5, opacity: 0.8 },
+      }).addTo(map);
+    }
+
+    function formatDistance(meters) {
+      if (unit === "mi") {
+        const mi = meters / 1609.344;
+        return `${mi.toFixed(2)} mi`;
+      }
+      const km = meters / 1000;
+      return `${km.toFixed(2)} km`;
+    }
+
+    function formatDuration(seconds) {
+      const h = Math.floor(seconds / 3600);
+      const m = Math.round((seconds % 3600) / 60);
+      return h > 0 ? `${h}h ${m}m` : `${m}m`;
+    }
+
+    function undoLastPoint() {
+      if (waypoints.length === 0) return;
+      waypoints.pop();
+      const m = markers.pop();
+      map.removeLayer(m);
+      refresh();
+    }
+
+    undoBtn.addEventListener("click", undoLastPoint);
+
+    window.addEventListener("keydown", (e) => {
+      const isUndo =
+        (e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "z";
+      if (!isUndo) return;
+      const t = e.target;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+      e.preventDefault();
+      undoLastPoint();
+    });
+
+    clearBtn.addEventListener("click", () => {
+      waypoints.length = 0;
+      markers.forEach((m) => map.removeLayer(m));
+      markers.length = 0;
+      refresh();
+    });
+
+    document.querySelectorAll('input[name="unit"]').forEach((el) => {
+      el.addEventListener("change", (e) => {
+        unit = e.target.value;
+        if (waypoints.length >= 2) fetchRoute();
+      });
+    });
+
+    document.getElementById("mode-select").addEventListener("change", (e) => {
+      mode = e.target.value;
+      if (waypoints.length >= 2) fetchRoute();
+    });
+
+    importBtn.addEventListener("click", () => importInput.click());
+
+    importInput.addEventListener("change", async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const trip = JSON.parse(text);
+        loadTrip(trip);
+      } catch (err) {
+        alert("Could not load trip: " + err.message);
+        console.error(err);
+      } finally {
+        importInput.value = "";
+      }
+    });
+
+    function loadTrip(trip) {
+      if (!trip || !Array.isArray(trip.waypoints) || trip.waypoints.length < 2) {
+        throw new Error("Invalid trip file (need at least 2 waypoints)");
+      }
+
+      waypoints.length = 0;
+      markers.forEach((m) => map.removeLayer(m));
+      markers.length = 0;
+      clearRoute();
+
+      if (trip.mode && ["foot", "bike", "car"].includes(trip.mode)) {
+        mode = trip.mode;
+        document.getElementById("mode-select").value = mode;
+      }
+      if (trip.unit === "km" || trip.unit === "mi") {
+        unit = trip.unit;
+        const radio = document.querySelector(`input[name="unit"][value="${unit}"]`);
+        if (radio) radio.checked = true;
+      }
+
+      suspendFetch = true;
+      try {
+        trip.waypoints.forEach((w) => {
+          addWaypoint(L.latLng(w.lat, w.lng));
+        });
+      } finally {
+        suspendFetch = false;
+      }
+
+      if (trip.geometry) {
+        drawRoute(trip.geometry);
+      }
+      if (typeof trip.distanceMeters === "number") {
+        distanceEl.textContent = formatDistance(trip.distanceMeters);
+      }
+      if (typeof trip.durationSeconds === "number") {
+        durationEl.textContent = formatDuration(trip.durationSeconds);
+      }
+      if (
+        typeof trip.distanceMeters === "number" &&
+        typeof trip.durationSeconds === "number" &&
+        trip.geometry
+      ) {
+        lastRoute = {
+          distanceMeters: trip.distanceMeters,
+          durationSeconds: trip.durationSeconds,
+          geometry: trip.geometry,
+        };
+        saveBtn.disabled = false;
+      }
+
+      if (routeLayer) {
+        map.fitBounds(routeLayer.getBounds(), { padding: [30, 30] });
+      } else {
+        const group = L.featureGroup(markers);
+        map.fitBounds(group.getBounds(), { padding: [30, 30] });
+      }
+    }
+
+    saveBtn.addEventListener("click", () => {
+      if (!lastRoute) return;
+      const savedAt = new Date();
+      const trip = {
+        savedAt: savedAt.toISOString(),
+        mode,
+        unit,
+        distance: formatDistance(lastRoute.distanceMeters),
+        duration: formatDuration(lastRoute.durationSeconds),
+        distanceMeters: lastRoute.distanceMeters,
+        durationSeconds: lastRoute.durationSeconds,
+        waypoints: waypoints.map((w, i) => ({
+          index: i + 1,
+          lat: w.lat,
+          lng: w.lng,
+        })),
+        geometry: lastRoute.geometry,
+      };
+      const blob = new Blob([JSON.stringify(trip, null, 2)], {
+        type: "application/json",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const stamp = savedAt.toISOString().replace(/[:.]/g, "-");
+      a.href = url;
+      a.download = `trip-${stamp}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    });
+  </script>
+</body>
+</html>
